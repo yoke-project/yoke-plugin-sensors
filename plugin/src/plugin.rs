@@ -6,6 +6,10 @@
 //!   emitted only while the Core has it activated.
 //! - **`sensors.snapshot` is the latest reading**, with its sequence. An interface that attaches late
 //!   subscribes to the stream, then asks the snapshot, and drops what the stream brings at or below it.
+//! - **Each sensor keeps its recent history in memory**, the pool's form: every reading for 15 minutes,
+//!   then a point a minute, back to `--history-seconds`. `sensors.history` answers it with the sequence
+//!   of its last reading, joined to the stream as the snapshot is; `{id, n}`, the last values of one
+//!   sensor, is still taken.
 //! - **A threshold is a sensor's own limit**, or the one the application sets among the unit's arguments.
 //!   A reading at or above it is `high` or `critical` at once, and back to `normal` only once it has come
 //!   back below it by the hysteresis; the occurrence is reported once the level has held for
@@ -15,7 +19,7 @@
 //! - **Every occurrence carries its facts as JSON in its detail**, which is what an interface client
 //!   receives; the line is for the log.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +29,7 @@ use serde_json::{json, Value};
 use yoke_sdk::plugin::{Capability, Declaration, Event, Object, Question, Severity, Stream, Unit};
 
 use crate::backend::{Kind, SensorBackend, Signal, Survey};
+use crate::history::{History, Refusal, Series, MAX_POINTS};
 
 pub const PLUGIN: &str = "com.yoke.sensors";
 /// The format every answer, sample and detail states as `schema`.
@@ -32,7 +37,7 @@ pub const SCHEMA: u32 = 1;
 
 /// The latest reading, with its sequence, what was found and what is followed.
 pub const SNAPSHOT: &str = "sensors.snapshot";
-/// The recent values of one sensor.
+/// The sensors' recent history; or, asked `{id, n}`, the last values of one.
 pub const HISTORY: &str = "sensors.history";
 pub const QUERIES: [&str; 2] = [SNAPSHOT, HISTORY];
 
@@ -49,7 +54,7 @@ pub const ALARM: &str = "sensors.alarm";
 pub const TRIP: &str = "sensors.trip";
 pub const OCCURRENCES: [&str; 5] = [HIGH, CRITICAL, CLEARED, ALARM, TRIP];
 
-/// The values kept of each sensor for `sensors.history`.
+/// The values `{id, n}` gives at most, as it always did.
 pub const HISTORY_CAP: usize = 900;
 /// No payload is larger: a reading of more sensors than fit is cut, and says so.
 pub const MAX_PAYLOAD: usize = 1024 * 1024 - 4096;
@@ -84,6 +89,8 @@ pub struct Config {
     /// The thresholds of one sensor, by id, over its own.
     pub high: BTreeMap<String, f64>,
     pub critical: BTreeMap<String, f64>,
+    /// How far back each sensor's history goes; 0 keeps none.
+    pub history_seconds: u64,
 }
 
 impl Default for Config {
@@ -96,6 +103,7 @@ impl Default for Config {
             critical_celsius: None,
             high: BTreeMap::new(),
             critical: BTreeMap::new(),
+            history_seconds: 6 * 3600,
         }
     }
 }
@@ -107,7 +115,8 @@ fn per_sensor(v: Option<&str>) -> Option<(String, f64)> {
 
 impl Config {
     /// `--interval-ms N` (at least 100), `--for-seconds N`, `--hysteresis-celsius C`, `--high-celsius C`,
-    /// `--critical-celsius C`, and `--high ID=V` and `--critical ID=V` as often as wanted; anything else,
+    /// `--critical-celsius C`, `--high ID=V` and `--critical ID=V` as often as wanted, and
+    /// `--history-seconds N` (at most a week); anything else,
     /// or a value that does not read, leaves the default.
     pub fn from_args(args: impl IntoIterator<Item = String>) -> Self {
         let mut c = Config::default();
@@ -124,6 +133,9 @@ impl Config {
                 "--critical-celsius" => c.critical_celsius = value.and_then(|v| v.parse().ok()).or(c.critical_celsius),
                 "--high" => c.high.extend(per_sensor(value)),
                 "--critical" => c.critical.extend(per_sensor(value)),
+                "--history-seconds" => {
+                    c.history_seconds = value.and_then(|v| v.parse().ok()).filter(|n| *n <= 7 * 86_400).unwrap_or(c.history_seconds)
+                }
                 _ => {}
             }
         }
@@ -220,18 +232,21 @@ impl Track {
 pub enum Error {
     Invalid(String),
     NotFound(String),
+    /// What this deployment will never give, as the application set it up.
+    Unsupported(String),
 }
 
 pub fn code(e: &Error) -> &'static str {
     match e {
         Error::Invalid(_) => "invalid",
         Error::NotFound(_) => "not_found",
+        Error::Unsupported(_) => "unsupported",
     }
 }
 
 pub fn message(e: &Error) -> String {
     match e {
-        Error::Invalid(m) | Error::NotFound(m) => m.clone(),
+        Error::Invalid(m) | Error::NotFound(m) | Error::Unsupported(m) => m.clone(),
     }
 }
 
@@ -250,13 +265,22 @@ fn input<T: DeserializeOwned>(what: &str, payload: &[u8]) -> Result<T, Error> {
 #[serde(default, deny_unknown_fields)]
 pub struct NoInput {}
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// What `sensors.history` takes: the pool's request — `stream`, `series`, `seconds`, `points`, each
+/// optional — or, as before, `{id, n}`, never the two mixed.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct HistoryInput {
-    /// A sensor's id, as the snapshot names it.
-    pub id: String,
-    /// Only the last `n` values.
-    #[serde(default)]
+    /// `sensors.readings`, the one stream with a history; it is the one when absent.
+    pub stream: Option<String>,
+    /// The series wanted, by name — a sensor's id; all when absent.
+    pub series: Option<Vec<String>>,
+    /// The span back from now; all that is kept when absent.
+    pub seconds: Option<u64>,
+    /// At most how many points a series.
+    pub points: Option<usize>,
+    /// As before: a sensor's id, as the snapshot names it.
+    pub id: Option<String>,
+    /// As before: only the last `n` values.
     pub n: Option<usize>,
 }
 
@@ -313,9 +337,6 @@ struct Crossing {
     threshold: Option<f64>,
 }
 
-/// A sensor's unit and its recent values, `(at_ms, value)`.
-type History = (&'static str, VecDeque<(u64, f64)>);
-
 /// The sensors as last read, what each has held, and whether the stream flows.
 pub struct Sensors {
     config: Config,
@@ -326,8 +347,8 @@ pub struct Sensors {
     readings: Vec<Value>,
     sources: BTreeMap<&'static str, usize>,
     tracks: HashMap<String, Track>,
-    /// Each sensor's unit and recent values.
-    history: HashMap<String, History>,
+    /// Each sensor's recent history, by its id, where the application keeps one.
+    history: BTreeMap<String, History>,
     /// Each sensor's device and label, for the lines of what the kernel signals.
     names: HashMap<String, String>,
     said: Option<(u8, String)>,
@@ -344,7 +365,7 @@ impl Sensors {
             readings: Vec::new(),
             sources: BTreeMap::new(),
             tracks: HashMap::new(),
-            history: HashMap::new(),
+            history: BTreeMap::new(),
             names: HashMap::new(),
             said: None,
         }
@@ -391,12 +412,14 @@ impl Sensors {
                     crossings.push(Crossing { level, sensor: s.id.clone(), name: name.clone(), value: v, unit: s.kind.unit(), threshold });
                 }
             }
-            if let Some(v) = s.value {
-                let (_, h) = self.history.entry(s.id.clone()).or_insert_with(|| (s.kind.unit(), VecDeque::new()));
-                if h.len() == HISTORY_CAP {
-                    h.pop_front();
-                }
-                h.push_back((self.at_ms, v));
+            let span_ms = self.config.history_seconds.saturating_mul(1000);
+            if span_ms > 0 {
+                let step_ms = self.config.interval_ms;
+                // A reading with no value keeps its instant and gives no point.
+                self.history
+                    .entry(s.id.clone())
+                    .or_insert_with(|| History::new(vec![Series::new(s.id.clone(), Some(s.kind.unit()))], step_ms, span_ms))
+                    .record(self.at_ms, self.sequence, &[s.value]);
             }
             let mut r = json!({
                 "id": s.id, "source": s.source, "device": s.device, "kind": s.kind, "label": s.label,
@@ -480,6 +503,80 @@ impl Sensors {
         }
     }
 
+    /// The answer to `sensors.history`: the pool's form, every sensor's series in one answer, at most
+    /// [`MAX_POINTS`] across them; or, asked `{id, n}`, the last `n` points of one sensor, as before and
+    /// now with the sequence.
+    pub fn history(&self, i: HistoryInput, now: u64) -> Result<Value, Error> {
+        let old = i.id.is_some() || i.n.is_some();
+        if old && (i.stream.is_some() || i.series.is_some() || i.seconds.is_some() || i.points.is_some()) {
+            return Err(Error::Invalid("the payload mixes {id, n} with stream, series, seconds or points: it is one or the other".into()));
+        }
+        let stream = i.stream.as_deref().unwrap_or(READINGS);
+        if stream != READINGS {
+            return Err(Error::NotFound(format!("{stream} keeps no history: {READINGS} is the stream with one")));
+        }
+        if self.config.history_seconds == 0 {
+            return Err(Error::Unsupported("the application keeps no history: --history-seconds is 0".into()));
+        }
+        let refusal = |r: Refusal| match r {
+            Refusal::Invalid(m) => Error::Invalid(m),
+            Refusal::NotFound(m) => Error::NotFound(m),
+        };
+        if old {
+            let Some(id) = i.id else { return Err(Error::Invalid("n is given without id".into())) };
+            let h = self.history.get(&id).filter(|h| h.since_ms().is_some());
+            let Some(h) = h else {
+                return Err(Error::NotFound(format!("no sensor {id} has a value: {SNAPSHOT} names those there are")));
+            };
+            let a = h.answer(READINGS, None, None, None, now).map_err(refusal)?;
+            let all = a["series"][0]["points"].as_array().cloned().unwrap_or_default();
+            if all.is_empty() {
+                return Err(Error::NotFound(format!("no sensor {id} has a value: {SNAPSHOT} names those there are")));
+            }
+            let skip = all.len().saturating_sub(i.n.unwrap_or(HISTORY_CAP));
+            return Ok(json!({
+                "schema": SCHEMA, "id": id, "unit": a["series"][0]["unit"], "sequence": a["sequence"],
+                "points": all[skip..],
+            }));
+        }
+        if let Some(p) = i.points.filter(|p| !(2..=MAX_POINTS).contains(p)) {
+            return Err(Error::Invalid(format!("points is {p}: it is from 2 to {MAX_POINTS}")));
+        }
+        if i.seconds == Some(0) {
+            return Err(Error::Invalid("seconds is 0: a span is at least a second".into()));
+        }
+        if let Some(wanted) = &i.series {
+            if let Some(n) = wanted.iter().find(|n| !self.history.contains_key(*n)) {
+                return Err(Error::NotFound(format!("{READINGS} keeps no series {n}: {SNAPSHOT} names the sensors there are")));
+            }
+        }
+        let count = i.series.as_ref().map_or(self.history.len(), Vec::len).max(1);
+        let budget = (MAX_POINTS / count).max(2);
+        let points = Some(i.points.map_or(budget, |p| p.min(budget)));
+        let (mut series, mut since) = (vec![], None::<u64>);
+        for (id, h) in &self.history {
+            if i.series.as_ref().is_some_and(|w| !w.contains(id)) {
+                continue;
+            }
+            let a = h.answer(READINGS, None, i.seconds, points, now).map_err(refusal)?;
+            if let Some(s) = a["since_ms"].as_u64() {
+                since = Some(since.map_or(s, |t| t.min(s)));
+            }
+            if let Some(list) = a["series"].as_array() {
+                series.extend(list.iter().cloned());
+            }
+        }
+        Ok(json!({
+            "schema": SCHEMA,
+            "stream": READINGS,
+            // Every sensor's history folds in every reading: the sequence is the last reading's.
+            "sequence": self.sequence,
+            "since_ms": since,
+            "step_ms": self.config.interval_ms,
+            "series": series,
+        }))
+    }
+
     pub fn answer(&self, query: &str, payload: &[u8]) -> Result<Vec<u8>, Error> {
         let v = match query {
             SNAPSHOT => {
@@ -499,12 +596,7 @@ impl Sensors {
             }
             HISTORY => {
                 let i: HistoryInput = input(query, payload)?;
-                let Some((unit, h)) = self.history.get(&i.id) else {
-                    return Err(Error::NotFound(format!("no sensor {} has a value: {SNAPSHOT} names those there are", i.id)));
-                };
-                let skip = h.len().saturating_sub(i.n.unwrap_or(HISTORY_CAP));
-                let points: Vec<Value> = h.iter().skip(skip).map(|(at, v)| json!({ "at_ms": at, "value": v })).collect();
-                json!({ "schema": SCHEMA, "id": i.id, "unit": unit, "points": points })
+                self.history(i, now_ms())?
             }
             other => return Err(Error::Invalid(format!("{other} is not a question of {PLUGIN}"))),
         };

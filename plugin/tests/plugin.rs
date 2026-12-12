@@ -344,7 +344,7 @@ async fn what_the_kernel_signals_is_reported_as_it_comes() {
 }
 
 #[tokio::test]
-async fn the_history_is_the_recent_values_of_one_sensor() {
+async fn the_history_asked_as_before_is_the_recent_values_of_one_sensor() {
     let (fake, core) = (Fake::new(), Core::default());
     let mut p = Sensors::new(config(), fake);
     for v in [50.0, 51.0, 52.0, 53.0] {
@@ -356,7 +356,7 @@ async fn the_history_is_the_recent_values_of_one_sensor() {
     p.handle(&core, &question(HISTORY, r#"{"id":"k10temp/temp1","n":2}"#)).await.unwrap();
     p.handle(&core, &question(HISTORY, r#"{"id":"k10temp/temp1"}"#)).await.unwrap();
     p.handle(&core, &question(HISTORY, r#"{"id":"gpu/temp1"}"#)).await.unwrap();
-    p.handle(&core, &question(HISTORY, "{}")).await.unwrap();
+    p.handle(&core, &question(HISTORY, r#"{"n":2}"#)).await.unwrap();
     p.handle(&core, &question(HISTORY, r#"{"id":"#)).await.unwrap();
     let said = core.take();
     let last = json_of(&said[0], 1);
@@ -364,8 +364,9 @@ async fn the_history_is_the_recent_values_of_one_sensor() {
     let values: Vec<f64> = last["points"].as_array().unwrap().iter().map(|p| p["value"].as_f64().unwrap()).collect();
     assert_eq!(values, [52.0, 53.0], "a failed read adds no value");
     assert_eq!(json_of(&said[1], 1)["points"].as_array().unwrap().len(), 4);
+    assert_eq!(last["sequence"], 5, "the answer as before, with the sequence of the last reading");
     assert!(said[2].starts_with("fail not_found: no sensor gpu/temp1"), "{said:?}");
-    assert!(said[3].starts_with("fail invalid: the payload is not what sensors.history takes: a field is missing"), "{said:?}");
+    assert_eq!(said[3], "fail invalid: n is given without id");
     assert!(said[4].starts_with("fail invalid: the payload is not what sensors.history takes: it is not JSON"), "{said:?}");
 }
 
@@ -433,4 +434,82 @@ fn a_reading_too_large_is_cut_and_says_so() {
     let (kept, cut) = fit(&items, 40);
     assert!(cut && kept.len() < 10 && !kept.is_empty());
     assert_eq!(fit(&items, 10_000), (items.clone(), false));
+}
+
+#[tokio::test]
+async fn the_history_in_the_pools_form_holds_every_sensor_joined_to_the_stream_by_its_sequence() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let mut p = Sensors::new(config(), fake);
+    for v in [50.0, 51.0, 52.0] {
+        p.tick(&core, laptop(v)).await.unwrap();
+    }
+    p.handle(&core, &activated(READINGS)).await.unwrap();
+    p.handle(&core, &question(HISTORY, r#"{"stream":"sensors.readings"}"#)).await.unwrap();
+    let a = json_of(&core.take()[0], 1);
+    assert_eq!((a["schema"].as_u64(), a["stream"].as_str(), a["sequence"].as_u64(), a["step_ms"].as_u64()), (Some(1), Some(READINGS), Some(3), Some(1000)));
+    let names: Vec<&str> = a["series"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["k10temp/temp1", "nvme/temp1", "thinkpad/fan1"], "one series a sensor, named by its id, in its order");
+    assert_eq!((a["series"][0]["unit"].as_str(), a["series"][2]["unit"].as_str()), (Some("°C"), Some("RPM")));
+    let cpu: Vec<f64> = a["series"][0]["points"].as_array().unwrap().iter().map(|p| p["value"].as_f64().unwrap()).collect();
+    assert_eq!(cpu, [50.0, 51.0, 52.0]);
+    assert!(a["since_ms"].as_u64().is_some());
+
+    // The next reading the stream brings is above the answer's sequence: nothing missing, nothing twice.
+    p.tick(&core, laptop(53.0)).await.unwrap();
+    assert_eq!(json_of(&core.take()[0], 2)["sequence"], 4);
+
+    // One sensor asked for, folded to fewer points; and what is refused.
+    p.handle(&core, &question(HISTORY, r#"{"series":["k10temp/temp1"],"points":2}"#)).await.unwrap();
+    let one = json_of(&core.take()[0], 1);
+    assert_eq!(one["series"].as_array().unwrap().len(), 1);
+    // Read within a few milliseconds, the four readings fold by time into one point or two.
+    let folded = one["series"][0]["points"].as_array().unwrap();
+    assert!(!folded.is_empty() && folded.len() <= 2 && folded[0].get("min").is_some(), "{one}");
+    for (payload, said) in [
+        (r#"{"stream":"sensors.snapshot"}"#, "fail not_found: sensors.snapshot keeps no history"),
+        (r#"{"series":["gpu/temp1"]}"#, "fail not_found: sensors.readings keeps no series gpu/temp1"),
+        (r#"{"points":1}"#, "fail invalid: points is 1"),
+        (r#"{"seconds":0}"#, "fail invalid: seconds is 0"),
+        (r#"{"id":"k10temp/temp1","points":10}"#, "fail invalid: the payload mixes {id, n}"),
+    ] {
+        p.handle(&core, &question(HISTORY, payload)).await.unwrap();
+        let got = core.take();
+        assert!(got[0].starts_with(said), "{payload}: {got:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_history_the_application_keeps_none_of_is_unsupported_either_way() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let config = Config::from_args(["--interval-ms", "1000", "--history-seconds", "0"].map(String::from));
+    let mut p = Sensors::new(config, fake);
+    p.tick(&core, laptop(50.0)).await.unwrap();
+    p.handle(&core, &question(HISTORY, "{}")).await.unwrap();
+    p.handle(&core, &question(HISTORY, r#"{"id":"k10temp/temp1"}"#)).await.unwrap();
+    let said = core.take();
+    assert!(said.iter().all(|l| l == "fail unsupported: the application keeps no history: --history-seconds is 0"), "{said:?}");
+}
+
+#[test]
+fn the_history_is_kept_six_hours_unless_the_application_says_otherwise() {
+    assert_eq!(Config::default().history_seconds, 21600);
+    assert_eq!(Config::from_args(["--history-seconds", "3600"].map(String::from)).history_seconds, 3600);
+    assert_eq!(Config::from_args(["--history-seconds", "9999999"].map(String::from)).history_seconds, 21600, "at most a week");
+}
+
+#[tokio::test]
+async fn forty_sensors_stay_within_one_answer() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let mut p = Sensors::new(config(), fake);
+    let many = Survey {
+        sensors: (0..40).map(|i| sensor(&format!("chip/temp{i}"), Kind::Temperature, Some(40.0 + i as f64), None, None)).collect(),
+    };
+    for _ in 0..600 {
+        p.tick(&core, many.clone()).await.unwrap();
+    }
+    p.handle(&core, &question(HISTORY, "{}")).await.unwrap();
+    let a = json_of(&core.take()[0], 1);
+    let total: usize = a["series"].as_array().unwrap().iter().map(|s| s["points"].as_array().unwrap().len()).sum();
+    assert_eq!(a["series"].as_array().unwrap().len(), 40);
+    assert!(total <= 10_000, "{total} points");
 }

@@ -12,10 +12,10 @@ mkdir -p "$results"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$results/started"
 CASE=yoke-plugin-sensors:the-watch.01
 
-finish() { # <verdict line>
-  echo "$1" | tee "$results/checks.txt"
+finish() { # <verdict line>...
+  printf '%s\n' "$@" | tee "$results/checks.txt"
   date -u +%Y-%m-%dT%H:%M:%SZ > "$results/finished"
-  [[ "$1" == pass* ]]
+  ! grep -qv '^pass' "$results/checks.txt"
   exit $?
 }
 
@@ -60,6 +60,23 @@ probe() { # <instance>; says why on a failure
 }
 
 if probe "$instance" > "$work/why"; then verdict="pass  $CASE"; else verdict="FAIL  $CASE — under $release: $(cat "$work/why")"; fi
+
+# The sensors' history, kept by default, in the pool's form. A runner may show no sensor: the answer is
+# then one with no series, and still states its stream, its sequence and its step.
+HISTORY=yoke-plugin-sensors:the-watch.02
+# std: yoke-plugin-sensors:the-watch.02
+history() { # <instance>; says why on a failure
+  yoke plugin grant com.yoke.sensors query.sensors.history.answer --instance "$1" > /dev/null || { echo "the grant was refused"; return 1; }
+  yoke unit restart sensors --instance "$1" > /dev/null || { echo "the unit did not restart"; return 1; }
+  sleep 5
+  local said
+  said="$(yoke unit ask sensors sensors.history --instance "$1" 2>&1)" || { echo "the history was refused: $said"; return 1; }
+  grep -q '"stream":"sensors.readings"' <<<"$said" || { echo "the answer is not the readings': $said"; return 1; }
+  grep -Eq '"sequence":[1-9]' <<<"$said" || { echo "the answer counts no reading: $said"; return 1; }
+  grep -q '"step_ms":2000' <<<"$said" || { echo "the answer is not at the unit's interval: $said"; return 1; }
+  grep -q '"series":\[' <<<"$said" || { echo "the answer holds no series list: $said"; return 1; }
+}
+if history "$instance" > "$work/why"; then verdict2="pass  $HISTORY"; else verdict2="FAIL  $HISTORY — under $release: $(cat "$work/why")"; fi
 kill -INT "$running" 2>/dev/null
 for _ in $(seq 1 30); do kill -0 "$running" 2>/dev/null || break; sleep 1; done
-finish "$verdict"
+finish "$verdict" "$verdict2"
